@@ -1,0 +1,14 @@
+PLUGIN_SOLOISTBROWSE
+	EN	Soloist Browse
+
+PLUGIN_SOLOISTBROWSE_DESC
+	EN	Browse Spotify in LMS and play it through one on-demand Soloist PCM daemon per account.
+
+PLUGIN_SOLOISTBROWSE_HOME
+	EN	Home
+
+PLUGIN_SOLOISTBROWSE_SEARCH
+	EN	Search
+
+PLUGIN_SOLOISTBROWSE_LIBRARY
+	EN	Your Library

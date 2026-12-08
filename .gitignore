@@ -1,0 +1,5 @@
+*.zip
+*.o
+*.so
+contrib/pcm-shim/libpulse.so.0
+.DS_Store

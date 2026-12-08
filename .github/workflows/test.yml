@@ -1,0 +1,23 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  perl-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Perl tests
+        run: prove -I. -r t
+      - name: Shell and shim syntax
+        run: |
+          sh -n tools/package.sh
+          sh -n tools/check-archive.sh
+          sh -n contrib/pcm-shim/check-symbols.sh
+          make -C contrib/pcm-shim -n
+      - name: Build and inspect archive
+        run: |
+          sh tools/package.sh
+          sh tools/check-archive.sh dist/LMS_Soloist_Browse-0.1.0.zip

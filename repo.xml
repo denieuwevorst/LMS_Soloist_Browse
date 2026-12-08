@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<extensions>
+  <details>
+    <title lang="EN">Soloist Browse repository</title>
+  </details>
+  <plugins>
+    <plugin name="SoloistBrowse" version="0.1.0" minTarget="8.0" maxTarget="*">
+      <title lang="EN">Soloist Browse</title>
+      <desc lang="EN">SpotOn-style Spotify browsing with one on-demand Soloist PCM daemon per account.</desc>
+      <creator>denieuwevorst</creator>
+      <url>https://github.com/denieuwevorst/LMS_Soloist_Browse/releases/download/0.1.0/LMS_Soloist_Browse-0.1.0.zip</url>
+      <sha></sha>
+      <link>https://github.com/denieuwevorst/LMS_Soloist_Browse</link>
+    </plugin>
+  </plugins>
+</extensions>

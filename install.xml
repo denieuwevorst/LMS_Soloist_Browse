@@ -1,0 +1,19 @@
+<?xml version="1.0" standalone="yes"?>
+<extension>
+  <name>PLUGIN_SOLOISTBROWSE</name>
+  <creator>denieuwevorst</creator>
+  <defaultState>enabled</defaultState>
+  <description>PLUGIN_SOLOISTBROWSE_DESC</description>
+  <category>musicservices</category>
+  <id>de5f0cb4-8f36-4f48-b40f-c5f4c5bd3f2b</id>
+  <module>Plugins::SoloistBrowse::Plugin</module>
+  <optionsURL>plugins/SoloistBrowse/settings/basic.html</optionsURL>
+  <homepageURL>https://github.com/denieuwevorst/LMS_Soloist_Browse</homepageURL>
+  <targetApplication>
+    <id>SqueezeCenter</id>
+    <minVersion>8.0</minVersion>
+    <maxVersion>*</maxVersion>
+  </targetApplication>
+  <type>2</type>
+  <version>0.1.0</version>
+</extension>

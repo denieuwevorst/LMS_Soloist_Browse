@@ -1,0 +1,66 @@
+[% PROCESS settings/header.html %]
+
+<h2>Soloist Browse</h2>
+
+<p>
+  Soloist is started only for an item selected for playback. At most one
+  Soloist process is owned by each Spotify account.
+</p>
+
+<label for="soloistBinary">Soloist binary</label><br>
+<input type="text" id="soloistBinary" name="pref_soloistBinary"
+       value="[% prefs.pref_soloistBinary %]" size="80">
+
+<p>
+  The binary must be installed separately. Soloist and third-party Spotify
+  playback binaries are not included in this plugin.
+</p>
+
+<label for="pcmShimDir">Built PCM shim directory</label><br>
+<input type="text" id="pcmShimDir" name="pref_pcmShimDir"
+       value="[% prefs.pref_pcmShimDir %]" size="80">
+
+<p>
+  Build <code>contrib/pcm-shim</code> and point this setting at the directory
+  containing <code>libpulse.so.0</code>.
+</p>
+
+<label for="apiKey">Soloist API key</label><br>
+<input type="password" id="apiKey" name="pref_apiKey"
+       value="[% prefs.pref_apiKey %]" size="80">
+
+<p><label>
+  <input type="checkbox" name="pref_diagnosticMode" value="1"
+         [% IF prefs.pref_diagnosticMode %]checked[% END %]>
+  Diagnostic shim logging
+</label></p>
+
+<label for="idleTimeout">Idle shutdown timeout (seconds)</label><br>
+<input type="number" id="idleTimeout" name="pref_idleTimeout" min="0" max="3600"
+       value="[% prefs.pref_idleTimeout || 20 %]">
+
+<h3>Accounts</h3>
+[% IF accounts && accounts.size %]
+  <ul>
+  [% FOREACH account IN accounts %]
+    <li>[% account.name | html %]</li>
+  [% END %]
+  </ul>
+[% ELSE %]
+  <p>No accounts are stored.</p>
+[% END %]
+
+<p>
+  To import stored credentials, place a validated <code>credentials.json</code>
+  in <code>&lt;LMS cache&gt;/soloistbrowse/__DISCOVER__/</code> and reload this
+  page. The plugin moves it into a private per-account directory. It does not
+  import arbitrary user-supplied paths.
+</p>
+
+[% IF credentialImport %]
+  <p>Credential intake result: [% credentialImport | html %]</p>
+[% END %]
+
+<input type="submit" name="saveSettings" value="Save Settings">
+
+[% PROCESS settings/footer.html %]
