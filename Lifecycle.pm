@@ -148,25 +148,37 @@ sub _dispatch_waiters {
         $self->{driver}->pause($account_id);
     }
 
+    my $completed = 0;
     my $ok = eval {
         $self->{driver}->play(
             account_id => $account_id,
             uri => $request->{uri},
             position_ms => $request->{position_ms},
+            callback => sub {
+                my ($accepted, $error) = @_;
+                return if $completed;
+                $completed = 1;
+                if (!$accepted) {
+                    $state->{state} = 'stopped';
+                    $state->{owner} = undef;
+                    $request->{callback}->(undef, $error || 'Soloist did not accept play');
+                    return;
+                }
+                $state->{state} = 'running';
+                $state->{owner} = $request->{player_id};
+                $state->{uri} = $request->{uri};
+                $state->{position_ms} = $request->{position_ms};
+                $request->{callback}->($account_id, undef);
+            },
         );
     };
     if (!$ok) {
         $state->{state} = 'stopped';
         $state->{owner} = undef;
+        $completed = 1;
         $request->{callback}->(undef, $@ || 'Soloist refused play command');
         return;
     }
-
-    $state->{state} = 'running';
-    $state->{owner} = $request->{player_id};
-    $state->{uri} = $request->{uri};
-    $state->{position_ms} = $request->{position_ms};
-    $request->{callback}->($account_id, undef);
 }
 
 sub _suspend_other_accounts {

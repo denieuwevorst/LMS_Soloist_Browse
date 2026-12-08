@@ -36,13 +36,24 @@ sub canSeek { 1 }
 sub canHandleTranscode { 0 }
 sub canDirectStream { 0 }
 sub trackGain { 0 }
+sub isRepeatingStream { 1 }
 sub contentType { 'wav' }
 sub formatOverride { 'wav' }
 sub bufferThreshold { 8 }
 
 sub scanUrl {
     my ($class, $url, $args) = @_;
-    $args->{cb}->($args->{song}->currentTrack);
+    my $song = $args->{song};
+    my $track = $song->currentTrack;
+    for my $target ($song, $track) {
+        next unless $target;
+        $target->bitrate(1_411_200) if $target->can('bitrate');
+        $target->samplerate(44_100) if $target->can('samplerate');
+        $target->samplesize(16) if $target->can('samplesize');
+        $target->channels(2) if $target->can('channels');
+    }
+    $song->blockalign(4) if $song->can('blockalign');
+    $args->{cb}->($track);
 }
 
 sub getMetadataFor {
@@ -118,10 +129,11 @@ sub new {
     ${*$self}{prefix} = _wav_header();
     ${*$self}{audio_bytes_left} = $duration > $position
         ? int(($duration - $position) * 44100 * 2 * 2)
-        : 0;
+        : undef;
     ${*$self}{url} = $args->{url};
     ${*$self}{account_id} = $item{account_id};
     ${*$self}{client_id} = eval { $args->{client}->master->id } || '';
+    ${*$self}{first_audio_logged} = 0;
     return $self;
 }
 
@@ -146,6 +158,16 @@ sub sysread {
     }
     ${*$self}{audio_bytes_left} -= $read
         if $read && defined ${*$self}{audio_bytes_left};
+    if ($read && !${*$self}{first_audio_logged}) {
+        ${*$self}{first_audio_logged} = 1;
+        eval {
+            require Plugins::SoloistBrowse::Plugin;
+            Plugins::SoloistBrowse::Plugin->noteFirstAudio(
+                ${*$self}{account_id}, $read
+            );
+            1;
+        } or $log->error("could not publish first PCM milestone: $@");
+    }
     return $read;
 }
 

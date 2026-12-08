@@ -110,6 +110,11 @@ sub stopAccount {
     $lifecycle->shutdown($account_id) if $lifecycle;
 }
 
+sub noteFirstAudio {
+    my ($class, $account_id, $bytes) = @_;
+    $runtime->noteFirstAudio($account_id, $bytes) if $runtime;
+}
+
 sub metadataForUrl {
     my ($class, $url) = @_;
     return $cache->get('solobrowse_meta_' . md5_hex($url || ''));

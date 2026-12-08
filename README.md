@@ -42,6 +42,8 @@ path.
 - LMS 8 or newer
 - Linux
 - a separately installed Spotify Soloist executable and valid Soloist key
+- one-time authorization of the Soloist Connect device in the Spotify app if
+  that data directory has no saved Soloist login
 - PulseAudio development headers and a compiler on the LMS host to build the
   shim (`build-essential libpulse-dev`)
 - Spotify Premium as required by Soloist
@@ -92,11 +94,14 @@ Evidence in the referenced upstream source:
   `position_ms` as an integer.
 
 Therefore no external Spotify app is needed to select or submit normal LMS
-menu items. A playback daemon still must hold a valid, account-scoped Soloist
-login. If Soloist's installed build cannot consume the imported stored
-credentials, runtime fails closed with a pairing message; it is not faked.
-This compatibility is the remaining real-host integration check because the
-Soloist binary itself is not redistributed here.
+menu items after Soloist has a saved login. Important: the upstream Soloist
+backend has no `credentials.json` account concept; SpotOn explicitly treats
+its `logged_in` state as Spotify Connect authorization. The LMS Login5
+credentials that power Browse do not log Soloist in. On a new Soloist data
+directory, authorize the announced SoloistBrowse device in the Spotify app
+once. Subsequent starts reuse that Soloist state. The plugin now fails closed
+after 60 seconds with this exact explanation instead of opening a silent
+zero-audio stream.
 
 ## Scope and menus
 
@@ -119,6 +124,23 @@ sh tools/check-archive.sh dist/LMS_Soloist_Browse-0.1.0.zip
 The isolated tests cover on-demand start, one-instance coalescing, start
 failure, idle stop, player transfer, URI/seek dispatch, S16/WAV protocol
 contracts, menu/API contracts, and exact archive layout.
+
+During playback the LMS log and the per-account `cache/soloist.log` expose
+this ordered sequence:
+
+```text
+stage=start
+stage=spawned
+stage=ws-port
+stage=authenticated
+stage=play-sent
+stage=track-confirmed
+stage=first-pcm
+```
+
+A completed `track-confirmed` followed by no `first-pcm` emits
+`stage=no-pcm` with the FIFO and Soloist log path. This distinguishes a
+Soloist control/login failure from an `LD_PRELOAD` shim or FIFO failure.
 
 ## License
 

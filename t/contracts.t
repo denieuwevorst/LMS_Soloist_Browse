@@ -73,6 +73,7 @@ is(Plugins::SoloistBrowse::ProtocolHandler::trackGain(), 0, 'LMS replay gain is 
 is(Plugins::SoloistBrowse::ProtocolHandler::contentType(), 'wav', 'PCM is exposed through native WAV');
 is(Plugins::SoloistBrowse::ProtocolHandler::canSeek(), 1, 'seek contract is enabled');
 is(Plugins::SoloistBrowse::ProtocolHandler::canDirectStream(), 0, 'PCM stays on the guarded FIFO path');
+is(Plugins::SoloistBrowse::ProtocolHandler::isRepeatingStream(), 1, 'unknown-duration PCM remains open');
 is(length(Plugins::SoloistBrowse::ProtocolHandler::_wav_header()), 44, 'native WAV header is 44 bytes');
 for my $feed (qw(handleFeed homeFeed searchFeed libraryFeed podcastsFeed)) {
     ok(Plugins::SoloistBrowse::Menu->can($feed), "menu contract supplies $feed");

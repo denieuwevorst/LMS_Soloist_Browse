@@ -375,6 +375,8 @@ sub _onMessage {
 		$log->warn("SoloistWS: daemon reported error (" . ($self->mac // '?')
 			. ", last command '" . ($self->lastCommand // 'unknown') . "'): "
 			. ($msg->{message} // 'unknown'));
+		$msg->{command} = $self->lastCommand
+			unless defined $msg->{command};
 	}
 	if (my $cb = $self->onEvent) {
 		$cb->($msg);

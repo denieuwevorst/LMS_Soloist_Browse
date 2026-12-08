@@ -6,8 +6,6 @@ use warnings;
 use File::Path qw(make_path);
 use File::Spec::Functions qw(catdir catfile);
 use POSIX qw(mkfifo);
-use Scalar::Util qw(looks_like_number);
-
 use Slim::Utils::Log;
 use Slim::Utils::Prefs;
 use Slim::Utils::Timers;
@@ -24,6 +22,7 @@ sub new {
     return bless {
         daemons => {},
         start_timeout => $args{start_timeout} || 15,
+        auth_timeout => $args{auth_timeout} || 60,
         poll_interval => $args{poll_interval} || 0.1,
     }, $class;
 }
@@ -59,6 +58,10 @@ sub start {
         spawned_at => Time::HiRes::time(),
     };
     $self->{daemons}{$account_id} = $daemon;
+    $log->info(
+        'Soloist playback stage=start account=' . _mask($account_id)
+        . " fifo=$config->{fifo}"
+    );
 
     my @args = (
         $config->{binary},
@@ -84,12 +87,31 @@ sub start {
     $ENV{SOLOIST_SHIM_RING_MS} = '200';
     $ENV{SOLOIST_SHIM_LOG} = $prefs->get('diagnosticMode') ? '1' : '0';
 
+    my $log_path = catfile($config->{cache_dir}, 'soloist.log');
+    open(my $child_log, '>>', $log_path)
+        or return $self->_start_failed(
+            $account_id, "cannot open Soloist log '$log_path': $!"
+        );
+    $daemon->{log_fh} = $child_log;
+    my $had_stderr_tie = defined tied(*STDERR);
+    untie *STDERR if $had_stderr_tie;
+    my $spawn_error;
     eval {
         require Proc::Background;
-        $daemon->{proc} = Proc::Background->new({ die_upon_destroy => 1 }, @args);
+        $daemon->{proc} = Proc::Background->new(
+            {
+                die_upon_destroy => 1,
+                stdout => $child_log,
+                stderr => $child_log,
+            },
+            @args,
+        );
         die "could not spawn Soloist\n" unless $daemon->{proc};
         1;
-    } or return $self->_start_failed($account_id, $@ || 'could not spawn Soloist');
+    } or $spawn_error = $@ || 'could not spawn Soloist';
+    tie *STDERR, 'Slim::Utils::Log::Trapper' if $had_stderr_tie;
+    return $self->_start_failed($account_id, $spawn_error) if $spawn_error;
+    $log->info('Soloist playback stage=spawned account=' . _mask($account_id));
 
     Slim::Utils::Timers::setTimer(
         $daemon,
@@ -103,11 +125,34 @@ sub play {
     my ($self, %args) = @_;
     my $daemon = $self->{daemons}{$args{account_id}} or die "Soloist account is not running\n";
     my $ws = $daemon->{ws} or die "Soloist control socket is not ready\n";
-    return $ws->sendCommand(
-        'play',
+    my $callback = $args{callback} || sub { };
+
+    $self->_finish_pending($daemon, 'superseded by newer play request')
+        if $daemon->{pending};
+    $daemon->{pending} = {
         uri => $args{uri},
         position_ms => int($args{position_ms} || 0),
+        callback => $callback,
+        sent_at => Time::HiRes::time(),
+    };
+
+    # This is SpotOn's tested wire contract. position_ms is sent only after
+    # the matching track_changed echo as a separate seek command.
+    my $sent = $ws->sendCommand('play', uri => $args{uri});
+    unless ($sent) {
+        delete $daemon->{pending};
+        die "Soloist control socket refused play\n";
+    }
+    $log->info(
+        'Soloist playback stage=play-sent account=' . _mask($args{account_id})
+        . " uri=$args{uri} position_ms=" . int($args{position_ms} || 0)
     );
+    Slim::Utils::Timers::setTimer(
+        $daemon,
+        Time::HiRes::time() + 10,
+        sub { $self->_play_timeout($args{account_id}) },
+    );
+    return 1;
 }
 
 sub pause {
@@ -124,6 +169,8 @@ sub stop {
     my $daemon = delete $self->{daemons}{$account_id} or return;
     Slim::Utils::Timers::killTimers($daemon);
     $daemon->{ws}->disconnect if $daemon->{ws};
+    $self->_finish_pending($daemon, 'Soloist account stream stopped');
+    close $daemon->{log_fh} if $daemon->{log_fh};
     $daemon->{proc}->die if $daemon->{proc} && $daemon->{proc}->alive;
     unlink $daemon->{fifo} if $daemon->{fifo} && -p $daemon->{fifo};
     return 1;
@@ -214,6 +261,10 @@ sub _poll_start {
     my $port_file = catfile($daemon->{data_dir}, 'ws.port');
     my ($port) = Plugins::SoloistBrowse::WsPortFile::readPort($port_file);
     if ($port) {
+        $log->info(
+            'Soloist playback stage=ws-port account=' . _mask($account_id)
+            . " port=$port"
+        );
         require Plugins::SoloistBrowse::SoloistWS;
         $daemon->{view} = bless({
             name => $daemon->{device_name},
@@ -227,6 +278,11 @@ sub _poll_start {
         );
         $daemon->{ws}->onEvent(sub { $self->_on_event($account_id, @_) });
         $daemon->{ws}->connect;
+        Slim::Utils::Timers::setTimer(
+            $daemon,
+            Time::HiRes::time() + $self->{auth_timeout},
+            sub { $self->_auth_timeout($account_id) },
+        );
         return;
     }
 
@@ -257,13 +313,16 @@ sub _on_event {
     }
     if (($event->{type} // '') eq 'auth_state') {
         unless ($event->{logged_in}) {
-            return $self->_start_failed(
-                $account_id,
-                'Soloist is not paired for this account; pair credentials before playback'
+            $log->warn(
+                'Soloist playback stage=auth-wait account=' . _mask($account_id)
+                . '; Soloist is a Connect receiver and credentials.json alone does not log it in'
             );
+            return;
         }
         return if $daemon->{state} eq 'ready';
+        Slim::Utils::Timers::killTimers($daemon, \&_auth_timeout);
         $daemon->{state} = 'ready';
+        $log->info('Soloist playback stage=authenticated account=' . _mask($account_id));
         my @ready = splice @{ $daemon->{ready} || [] };
         @{ $daemon->{errors} } = ();
         $_->() for @ready;
@@ -272,13 +331,63 @@ sub _on_event {
             sub { $self->_watch_process($account_id) },
         );
     }
+    if (my $pending = $daemon->{pending}) {
+        my $type = $event->{type} // '';
+        my $uri = ref($event->{item}) eq 'HASH' ? ($event->{item}{uri} // '') : '';
+        if ($type eq 'track_changed' && $uri eq $pending->{uri}) {
+            $log->info(
+                'Soloist playback stage=track-confirmed account='
+                . _mask($account_id) . " uri=$uri"
+            );
+            if ($pending->{position_ms} > 0) {
+                unless ($daemon->{ws}->sendCommand(
+                    'seek', position_ms => $pending->{position_ms}
+                )) {
+                    return $self->_finish_pending(
+                        $daemon, 'Soloist refused the post-start seek'
+                    );
+                }
+            }
+            $self->_finish_pending($daemon, undef);
+            delete $daemon->{first_audio_at};
+            Slim::Utils::Timers::setTimer(
+                $daemon,
+                Time::HiRes::time() + 10,
+                sub { $self->_audio_timeout($account_id) },
+            );
+            return;
+        }
+        if ($type eq 'error') {
+            $self->_finish_pending(
+                $daemon,
+                'Soloist rejected ' . ($event->{command} // 'play') . ': '
+                . ($event->{message} // 'unknown error'),
+            );
+        }
+    }
+}
+
+sub _auth_timeout {
+    my ($self, $account_id) = @_;
+    my $daemon = $self->{daemons}{$account_id} or return;
+    return if $daemon->{state} eq 'ready';
+    $self->_start_failed(
+        $account_id,
+        "Soloist never reported logged_in=true within $self->{auth_timeout} seconds; "
+        . 'credentials.json is for LMS '
+        . 'browse APIs, while Soloist requires its Connect device to be '
+        . 'authorized in the Spotify app at least once'
+    );
 }
 
 sub _watch_process {
     my ($self, $account_id) = @_;
     my $daemon = $self->{daemons}{$account_id} or return;
     if (!$daemon->{proc} || !$daemon->{proc}->alive) {
-        $log->warn("Soloist process for account $account_id exited");
+        $log->warn(
+            'Soloist process for account ' . _mask($account_id) . ' exited; inspect '
+            . catfile($daemon->{cache_dir}, 'soloist.log')
+        );
         $self->stop($account_id);
         return;
     }
@@ -299,6 +408,53 @@ sub _start_failed {
     $_->($message || 'Soloist start failed') for @errors;
     $self->stop($account_id);
     return 0;
+}
+
+sub noteFirstAudio {
+    my ($self, $account_id, $bytes) = @_;
+    my $daemon = $self->{daemons}{$account_id} or return;
+    return if $daemon->{first_audio_at};
+    $daemon->{first_audio_at} = Time::HiRes::time();
+    Slim::Utils::Timers::killTimers($daemon, \&_audio_timeout);
+    $log->info(
+        'Soloist playback stage=first-pcm account=' . _mask($account_id)
+        . " bytes=$bytes fifo=$daemon->{fifo}"
+    );
+}
+
+sub _play_timeout {
+    my ($self, $account_id) = @_;
+    my $daemon = $self->{daemons}{$account_id} or return;
+    return unless $daemon->{pending};
+    $self->_finish_pending(
+        $daemon,
+        'Soloist did not echo the requested track within 10 seconds',
+    );
+}
+
+sub _audio_timeout {
+    my ($self, $account_id) = @_;
+    my $daemon = $self->{daemons}{$account_id} or return;
+    return if $daemon->{first_audio_at};
+    $log->error(
+        'Soloist playback stage=no-pcm account=' . _mask($account_id)
+        . " fifo=$daemon->{fifo}; inspect " . catfile(
+            $daemon->{cache_dir}, 'soloist.log'
+        ) . ' and verify the PCM shim loaded'
+    );
+}
+
+sub _finish_pending {
+    my ($self, $daemon, $error) = @_;
+    my $pending = delete $daemon->{pending} or return;
+    Slim::Utils::Timers::killTimers($daemon, \&_play_timeout);
+    $pending->{callback}->($error ? 0 : 1, $error);
+}
+
+sub _mask {
+    my ($account_id) = @_;
+    return 'unknown' unless defined $account_id && length $account_id;
+    return substr($account_id, 0, 4) . '****';
 }
 
 package Plugins::SoloistBrowse::Runtime::DaemonView;

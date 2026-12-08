@@ -205,7 +205,10 @@ sub fail {
 sub play {
     my ($self, %args) = @_;
     push @{ $self->{plays} }, \%args;
-    return exists $self->{play_result} ? $self->{play_result} : 1;
+    my $result = exists $self->{play_result} ? $self->{play_result} : 1;
+    $args{callback}->($result, $result ? undef : 'Soloist refused play command')
+        if $args{callback};
+    return 1;
 }
 
 sub pause { $_[0]->{pauses}++; return 1 }
