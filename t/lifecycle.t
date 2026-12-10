@@ -4,6 +4,19 @@ use warnings;
 use Test::More;
 use FindBin;
 
+BEGIN {
+    package Slim::Utils::Log;
+    sub logger { return bless {}, __PACKAGE__ }
+    sub import {
+        no strict 'refs';
+        *{caller() . '::logger'} = \&logger;
+    }
+    sub warn { }
+    $INC{'Slim/Utils/Log.pm'} = __FILE__;
+}
+
+require "$FindBin::Bin/../Diagnostics.pm";
+$INC{'Plugins/SoloistBrowse/Diagnostics.pm'} = __FILE__;
 require "$FindBin::Bin/../Lifecycle.pm";
 
 sub driver {

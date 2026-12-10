@@ -3,6 +3,7 @@ package Plugins::SoloistBrowse::Runtime;
 use strict;
 use warnings;
 
+use Carp ();
 use File::Path qw(make_path);
 use File::Spec::Functions qw(catdir catfile);
 use POSIX qw(mkfifo);
@@ -12,6 +13,7 @@ use Slim::Utils::Timers;
 use Time::HiRes ();
 
 use Plugins::SoloistBrowse::WsPortFile ();
+use Plugins::SoloistBrowse::Diagnostics;
 
 my $log = logger('plugin.soloistbrowse');
 my $prefs = preferences('plugin.soloistbrowse');
@@ -30,15 +32,31 @@ sub new {
 sub start {
     my ($self, %args) = @_;
     my $account_id = $args{account_id};
-    my $success = $args{success_cb} || sub { };
-    my $error = $args{error_cb} || sub { };
+    my $success = exists $args{success_cb} ? $args{success_cb} : sub { };
+    my $error = exists $args{error_cb} ? $args{error_cb} : sub { };
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'runtime-start-enter', account => $account_id,
+    );
+    unless (ref($success) eq 'CODE' && ref($error) eq 'CODE') {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'runtime-start-enter', 'start callbacks are not CODE references',
+            account => $account_id,
+        );
+        Carp::croak('start callbacks must be CODE references');
+    }
 
     my $old = $self->{daemons}{$account_id};
     if ($old && $old->{state} eq 'ready') {
+        Plugins::SoloistBrowse::Diagnostics::stage(
+            'runtime-start-reuse', account => $account_id, result => 'ready',
+        );
         $success->();
         return 1;
     }
     if ($old && $old->{state} eq 'starting') {
+        Plugins::SoloistBrowse::Diagnostics::stage(
+            'runtime-start-coalesce', account => $account_id, result => 'waiting',
+        );
         push @{ $old->{ready} }, $success;
         push @{ $old->{errors} }, $error;
         return 1;
@@ -46,6 +64,9 @@ sub start {
 
     my ($config, $config_error) = $self->_config($account_id);
     if ($config_error) {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'runtime-config', $config_error, account => $account_id,
+        );
         $error->($config_error);
         return 0;
     }
@@ -58,9 +79,9 @@ sub start {
         spawned_at => Time::HiRes::time(),
     };
     $self->{daemons}{$account_id} = $daemon;
-    $log->info(
-        'Soloist playback stage=start account=' . _mask($account_id)
-        . " fifo=$config->{fifo}"
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'runtime-start',
+        account => $account_id, fifo => $config->{fifo},
     );
 
     my @args = (
@@ -86,6 +107,14 @@ sub start {
     $ENV{SOLOIST_SHIM_MODE} = 'live-ring';
     $ENV{SOLOIST_SHIM_RING_MS} = '200';
     $ENV{SOLOIST_SHIM_LOG} = $prefs->get('diagnosticMode') ? '1' : '0';
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'shim-preload',
+        account => $account_id,
+        shim => $shim,
+        fifo => $config->{fifo},
+        format => 's16le-44100-stereo',
+        preload => 'set',
+    );
 
     my $log_path = catfile($config->{cache_dir}, 'soloist.log');
     open(my $child_log, '>>', $log_path)
@@ -111,7 +140,11 @@ sub start {
     } or $spawn_error = $@ || 'could not spawn Soloist';
     tie *STDERR, 'Slim::Utils::Log::Trapper' if $had_stderr_tie;
     return $self->_start_failed($account_id, $spawn_error) if $spawn_error;
-    $log->info('Soloist playback stage=spawned account=' . _mask($account_id));
+    my $pid = eval { $daemon->{proc}->pid } || 'unknown';
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'process-spawned', account => $account_id, pid => $pid,
+        binary => $config->{binary}, log => $log_path,
+    );
 
     Slim::Utils::Timers::setTimer(
         $daemon,
@@ -123,10 +156,34 @@ sub start {
 
 sub play {
     my ($self, %args) = @_;
-    my $daemon = $self->{daemons}{$args{account_id}} or die "Soloist account is not running\n";
-    my $ws = $daemon->{ws} or die "Soloist control socket is not ready\n";
-    my $callback = $args{callback} || sub { };
-
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'runtime-play-enter',
+        account => $args{account_id}, uri => $args{uri},
+    );
+    my $callback = exists $args{callback} ? $args{callback} : sub { };
+    unless (ref($callback) eq 'CODE') {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'runtime-play-enter', 'callback is not a CODE reference',
+            account => $args{account_id},
+        );
+        Carp::croak('callback must be a CODE reference');
+    }
+    my $daemon = $self->{daemons}{$args{account_id}};
+    unless ($daemon) {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'runtime-play-enter', 'Soloist account daemon is not running',
+            account => $args{account_id}, uri => $args{uri},
+        );
+        die "Soloist account is not running\n";
+    }
+    my $ws = $daemon->{ws};
+    unless ($ws) {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'runtime-play-enter', 'Soloist control socket is not ready',
+            account => $args{account_id}, uri => $args{uri},
+        );
+        die "Soloist control socket is not ready\n";
+    }
     $self->_finish_pending($daemon, 'superseded by newer play request')
         if $daemon->{pending};
     $daemon->{pending} = {
@@ -141,11 +198,16 @@ sub play {
     my $sent = $ws->sendCommand('play', uri => $args{uri});
     unless ($sent) {
         delete $daemon->{pending};
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'play-command-sent', 'control socket rejected play',
+            account => $args{account_id}, uri => $args{uri},
+        );
         die "Soloist control socket refused play\n";
     }
-    $log->info(
-        'Soloist playback stage=play-sent account=' . _mask($args{account_id})
-        . " uri=$args{uri} position_ms=" . int($args{position_ms} || 0)
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'play-command-sent',
+        account => $args{account_id}, uri => $args{uri},
+        position_ms => int($args{position_ms} || 0),
     );
     Slim::Utils::Timers::setTimer(
         $daemon,
@@ -203,17 +265,24 @@ sub shutdown {
 
 sub _config {
     my ($self, $account_id) = @_;
-    return (undef, 'account id is missing') unless defined $account_id && length $account_id;
-    return (undef, 'invalid account id')
-        unless $account_id =~ /\A[A-Za-z0-9_.-]{1,128}\z/;
+    unless (defined $account_id && length $account_id) {
+        return $self->_config_failure($account_id, 'account id is missing');
+    }
+    unless ($account_id =~ /\A[A-Za-z0-9_.-]{1,128}\z/) {
+        return $self->_config_failure($account_id, 'invalid account id');
+    }
 
     my $binary = $prefs->get('soloistBinary') || '';
     my $shim_dir = $prefs->get('pcmShimDir') || '';
     my $api_key = $prefs->get('apiKey') || '';
-    return (undef, 'Soloist binary is not configured') unless -f $binary && -x $binary;
-    return (undef, 'PCM shim directory is not configured')
-        unless -f catfile($shim_dir, 'libpulse.so.0');
-    return (undef, 'Soloist API key is not configured') unless length $api_key;
+    return $self->_config_failure($account_id, 'Soloist binary is not configured')
+        unless -f $binary && -x $binary;
+    my $shim = catfile($shim_dir, 'libpulse.so.0');
+    return $self->_config_failure(
+        $account_id, 'PCM shim libpulse.so.0 is missing or unreadable'
+    ) unless -f $shim && -r $shim;
+    return $self->_config_failure($account_id, 'Soloist API key is not configured')
+        unless length $api_key;
 
     my $root = catdir(
         $server_prefs->get('cachedir'),
@@ -236,8 +305,15 @@ sub _config {
         }
         mkfifo($fifo, 0660) == 0 or die "cannot create FIFO '$fifo': $!\n";
         1;
-    } or return (undef, $@ || 'cannot initialize account runtime directories');
+    } or return $self->_config_failure(
+        $account_id, $@ || 'cannot initialize account runtime directories'
+    );
 
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'runtime-config',
+        account => $account_id, result => 'valid',
+        binary => $binary, shim => $shim, fifo => $fifo,
+    );
     return ({
         account_id => $account_id,
         binary => $binary,
@@ -248,6 +324,14 @@ sub _config {
         fifo => $fifo,
         device_name => 'SoloistBrowse ' . substr($account_id, 0, 8),
     }, undef);
+}
+
+sub _config_failure {
+    my ($self, $account_id, $error) = @_;
+    Plugins::SoloistBrowse::Diagnostics::failure(
+        'runtime-config', $error, account => $account_id,
+    );
+    return (undef, $error);
 }
 
 sub _poll_start {
@@ -261,9 +345,8 @@ sub _poll_start {
     my $port_file = catfile($daemon->{data_dir}, 'ws.port');
     my ($port) = Plugins::SoloistBrowse::WsPortFile::readPort($port_file);
     if ($port) {
-        $log->info(
-            'Soloist playback stage=ws-port account=' . _mask($account_id)
-            . " port=$port"
+        Plugins::SoloistBrowse::Diagnostics::stage(
+            'ws-port', account => $account_id, port => $port,
         );
         require Plugins::SoloistBrowse::SoloistWS;
         $daemon->{view} = bless({
@@ -277,7 +360,18 @@ sub _poll_start {
             port => $port,
         );
         $daemon->{ws}->onEvent(sub { $self->_on_event($account_id, @_) });
-        $daemon->{ws}->connect;
+        my $connected = eval {
+            $daemon->{ws}->connect;
+            1;
+        };
+        unless ($connected) {
+            return $self->_start_failed(
+                $account_id, $@ || 'WebSocket connect call failed'
+            );
+        }
+        Plugins::SoloistBrowse::Diagnostics::stage(
+            'ws-connect-call', account => $account_id, port => $port, result => 'ok',
+        );
         Slim::Utils::Timers::setTimer(
             $daemon,
             Time::HiRes::time() + $self->{auth_timeout},
@@ -306,26 +400,39 @@ sub _on_event {
     my ($self, $account_id, $event) = @_;
     my $daemon = $self->{daemons}{$account_id} or return;
     return unless ref($event) eq 'HASH';
+    if (($event->{type} // '') eq '_transport' && ($event->{state} // '') eq 'open') {
+        Plugins::SoloistBrowse::Diagnostics::stage(
+            'ws-connected', account => $account_id, result => 'open',
+        );
+    }
     if (($event->{type} // '') eq '_transport' && ($event->{state} // '') eq 'closed') {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'ws-transport', 'control connection closed',
+            account => $account_id, daemon_state => $daemon->{state},
+        );
         return $self->_start_failed($account_id, 'Soloist control socket closed during startup')
             if $daemon->{state} eq 'starting';
         $daemon->{state} = 'down';
     }
     if (($event->{type} // '') eq 'auth_state') {
         unless ($event->{logged_in}) {
-            $log->warn(
-                'Soloist playback stage=auth-wait account=' . _mask($account_id)
-                . '; Soloist is a Connect receiver and credentials.json alone does not log it in'
+            Plugins::SoloistBrowse::Diagnostics::stage(
+                'ws-auth-wait',
+                account => $account_id, result => 'logged_out',
             );
             return;
         }
         return if $daemon->{state} eq 'ready';
         Slim::Utils::Timers::killTimers($daemon, \&_auth_timeout);
         $daemon->{state} = 'ready';
-        $log->info('Soloist playback stage=authenticated account=' . _mask($account_id));
+        Plugins::SoloistBrowse::Diagnostics::stage(
+            'ws-authenticated', account => $account_id, result => 'logged_in',
+        );
         my @ready = splice @{ $daemon->{ready} || [] };
         @{ $daemon->{errors} } = ();
-        $_->() for @ready;
+        $self->_invoke_callback(
+            'runtime-start-success-callback', $account_id, $_
+        ) for @ready;
         Slim::Utils::Timers::setTimer(
             $daemon, Time::HiRes::time() + 5,
             sub { $self->_watch_process($account_id) },
@@ -335,9 +442,8 @@ sub _on_event {
         my $type = $event->{type} // '';
         my $uri = ref($event->{item}) eq 'HASH' ? ($event->{item}{uri} // '') : '';
         if ($type eq 'track_changed' && $uri eq $pending->{uri}) {
-            $log->info(
-                'Soloist playback stage=track-confirmed account='
-                . _mask($account_id) . " uri=$uri"
+            Plugins::SoloistBrowse::Diagnostics::stage(
+                'track-confirmed', account => $account_id, uri => $uri,
             );
             if ($pending->{position_ms} > 0) {
                 unless ($daemon->{ws}->sendCommand(
@@ -402,10 +508,17 @@ sub _start_failed {
     my $daemon = $self->{daemons}{$account_id};
     return 0 unless $daemon;
     $message =~ s/\s+\z// if defined $message;
-    $log->error("Soloist start failed for account $account_id: $message");
+    Plugins::SoloistBrowse::Diagnostics::failure(
+        'runtime-start-failed', $message, account => $account_id,
+    );
     $daemon->{state} = 'failed';
     my @errors = splice @{ $daemon->{errors} || [] };
-    $_->($message || 'Soloist start failed') for @errors;
+    $self->_invoke_callback(
+        'runtime-start-error-callback',
+        $account_id,
+        $_,
+        $message || 'Soloist start failed',
+    ) for @errors;
     $self->stop($account_id);
     return 0;
 }
@@ -416,9 +529,9 @@ sub noteFirstAudio {
     return if $daemon->{first_audio_at};
     $daemon->{first_audio_at} = Time::HiRes::time();
     Slim::Utils::Timers::killTimers($daemon, \&_audio_timeout);
-    $log->info(
-        'Soloist playback stage=first-pcm account=' . _mask($account_id)
-        . " bytes=$bytes fifo=$daemon->{fifo}"
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'first-pcm',
+        account => $account_id, bytes => $bytes, fifo => $daemon->{fifo},
     );
 }
 
@@ -436,11 +549,10 @@ sub _audio_timeout {
     my ($self, $account_id) = @_;
     my $daemon = $self->{daemons}{$account_id} or return;
     return if $daemon->{first_audio_at};
-    $log->error(
-        'Soloist playback stage=no-pcm account=' . _mask($account_id)
-        . " fifo=$daemon->{fifo}; inspect " . catfile(
-            $daemon->{cache_dir}, 'soloist.log'
-        ) . ' and verify the PCM shim loaded'
+    Plugins::SoloistBrowse::Diagnostics::failure(
+        'no-pcm', 'no FIFO PCM arrived within 10 seconds',
+        account => $account_id, fifo => $daemon->{fifo},
+        log => catfile($daemon->{cache_dir}, 'soloist.log'),
     );
 }
 
@@ -448,7 +560,38 @@ sub _finish_pending {
     my ($self, $daemon, $error) = @_;
     my $pending = delete $daemon->{pending} or return;
     Slim::Utils::Timers::killTimers($daemon, \&_play_timeout);
-    $pending->{callback}->($error ? 0 : 1, $error);
+    unless (ref($pending->{callback}) eq 'CODE') {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'play-callback', 'pending callback is not a CODE reference',
+        );
+        return;
+    }
+    $self->_invoke_callback(
+        'runtime-play-callback',
+        $daemon->{account_id},
+        $pending->{callback},
+        $error ? 0 : 1,
+        $error,
+    );
+}
+
+sub _invoke_callback {
+    my ($self, $stage, $account_id, $callback, @args) = @_;
+    unless (ref($callback) eq 'CODE') {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            $stage, 'callback is not a CODE reference', account => $account_id,
+        );
+        return 0;
+    }
+    my $ok = eval { $callback->(@args); 1 };
+    unless ($ok) {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            $stage, $@ || 'callback threw',
+            account => $account_id,
+        );
+        return 0;
+    }
+    return 1;
 }
 
 sub _mask {

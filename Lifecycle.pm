@@ -8,6 +8,7 @@ use warnings;
 
 use Carp ();
 use Scalar::Util qw(looks_like_number);
+use Plugins::SoloistBrowse::Diagnostics;
 
 sub new {
     my ($class, %args) = @_;
@@ -41,7 +42,20 @@ sub acquire {
     my $player_id  = $args{player_id} // '';
     my $uri        = $args{uri} // '';
     my $position   = defined $args{position_ms} ? int($args{position_ms}) : 0;
-    my $callback   = $args{callback} || sub { };
+    my $callback   = exists $args{callback} ? $args{callback} : sub { };
+
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'lifecycle-acquire',
+        account => $account_id, player => $player_id, uri => $uri,
+        position_ms => $position,
+    );
+    unless (ref($callback) eq 'CODE') {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'lifecycle-acquire', 'callback is not a CODE reference',
+            account => $account_id, player => $player_id,
+        );
+        Carp::croak('callback must be a CODE reference');
+    }
 
     Carp::croak('account_id is required') unless length $account_id;
     Carp::croak('player_id is required') unless length $player_id;
@@ -76,18 +90,36 @@ sub acquire {
 
     $state->{state} = 'starting';
     my $generation = ++$state->{generation};
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'runtime-start-call',
+        account => $account_id, player => $player_id,
+    );
     eval {
         $self->{driver}->start(
             account_id => $account_id,
             success_cb => sub {
+                Plugins::SoloistBrowse::Diagnostics::stage(
+                    'runtime-start-callback',
+                    account => $account_id, result => 'ready',
+                );
                 $self->_started($account_id, $generation);
             },
             error_cb => sub {
+                Plugins::SoloistBrowse::Diagnostics::failure(
+                    'runtime-start-callback', $_[0] || 'unknown startup error',
+                    account => $account_id,
+                );
                 $self->_failed($account_id, $generation, @_);
             },
         );
         1;
-    } or $self->_failed($account_id, $generation, $@ || 'start failed');
+    } or do {
+        my $error = $@ || 'start failed';
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'runtime-start-call', $error, account => $account_id,
+        );
+        $self->_failed($account_id, $generation, $error);
+    };
     return 1;
 }
 
@@ -118,6 +150,9 @@ sub _started {
     my $state = $self->{accounts}{$account_id} or return;
     return unless $state->{generation} == $generation;
     $state->{state} = 'running';
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'lifecycle-started', account => $account_id,
+    );
     $self->_dispatch_waiters($account_id);
 }
 
@@ -149,6 +184,11 @@ sub _dispatch_waiters {
     }
 
     my $completed = 0;
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'runtime-play-call',
+        account => $account_id, player => $request->{player_id}, uri => $request->{uri},
+        position_ms => $request->{position_ms},
+    );
     my $ok = eval {
         $self->{driver}->play(
             account_id => $account_id,
@@ -159,6 +199,10 @@ sub _dispatch_waiters {
                 return if $completed;
                 $completed = 1;
                 if (!$accepted) {
+                    Plugins::SoloistBrowse::Diagnostics::failure(
+                        'runtime-play-callback', $error || 'Soloist did not accept play',
+                        account => $account_id, player => $request->{player_id},
+                    );
                     $state->{state} = 'stopped';
                     $state->{owner} = undef;
                     $request->{callback}->(undef, $error || 'Soloist did not accept play');
@@ -168,11 +212,19 @@ sub _dispatch_waiters {
                 $state->{owner} = $request->{player_id};
                 $state->{uri} = $request->{uri};
                 $state->{position_ms} = $request->{position_ms};
+                Plugins::SoloistBrowse::Diagnostics::stage(
+                    'runtime-play-callback',
+                    account => $account_id, player => $request->{player_id}, result => 'ready',
+                );
                 $request->{callback}->($account_id, undef);
             },
         );
     };
     if (!$ok) {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'runtime-play-call', $@ || 'Soloist refused play command',
+            account => $account_id, player => $request->{player_id},
+        );
         $state->{state} = 'stopped';
         $state->{owner} = undef;
         $completed = 1;

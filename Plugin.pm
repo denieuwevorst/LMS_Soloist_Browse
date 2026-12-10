@@ -93,11 +93,36 @@ sub shutdownPlugin {
 
 sub preparePlayback {
     my ($class, %args) = @_;
+    require Plugins::SoloistBrowse::Diagnostics;
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'plugin-prepare-playback',
+        account => $args{account_id},
+        player => $args{player_id},
+        uri => $args{uri},
+    );
+    unless (ref($args{callback}) eq 'CODE') {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'plugin-prepare-playback', 'callback is not a CODE reference',
+            account => $args{account_id},
+        );
+        return;
+    }
     unless ($lifecycle) {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'plugin-prepare-playback', 'lifecycle is not initialized',
+            account => $args{account_id},
+        );
         $args{callback}->(undef, 'Soloist Browse has not initialized');
         return;
     }
-    $lifecycle->acquire(%args);
+    my $ok = eval { $lifecycle->acquire(%args); 1 };
+    if (!$ok) {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'plugin-prepare-playback', $@ || 'lifecycle acquisition failed',
+            account => $args{account_id},
+        );
+        $args{callback}->(undef, $@ || 'Playback lifecycle rejected the request');
+    }
 }
 
 sub streamInfo {

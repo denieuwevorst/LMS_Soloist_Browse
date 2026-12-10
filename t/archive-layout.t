@@ -8,6 +8,7 @@ use File::Spec;
 my $root = File::Spec->catdir($FindBin::Bin, '..');
 for my $path (qw(
     Plugin.pm ProtocolHandler.pm Lifecycle.pm Runtime.pm Menu.pm Settings.pm
+    Diagnostics.pm
     install.xml repo.xml strings.txt README.md LICENSE
     API/SpClient.pm API/Login5.pm API/Pathfinder.pm
     contrib/pcm-shim/pulse_shim.c contrib/pcm-shim/Makefile

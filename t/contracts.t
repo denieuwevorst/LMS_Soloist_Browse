@@ -13,6 +13,7 @@ BEGIN {
         *{caller() . '::logger'} = \&logger;
     }
     sub error { }
+    sub warn { }
     $INC{'Slim/Utils/Log.pm'} = __FILE__;
 
     package Slim::Player::ProtocolHandlers;
@@ -50,6 +51,8 @@ BEGIN {
     $INC{'Slim/Utils/Strings.pm'} = __FILE__;
 }
 
+require "$FindBin::Bin/../Diagnostics.pm";
+$INC{'Plugins/SoloistBrowse/Diagnostics.pm'} = __FILE__;
 require "$FindBin::Bin/../ProtocolHandler.pm";
 require "$FindBin::Bin/../Menu.pm";
 
@@ -77,6 +80,45 @@ is(Plugins::SoloistBrowse::ProtocolHandler::isRepeatingStream(), 1, 'unknown-dur
 is(length(Plugins::SoloistBrowse::ProtocolHandler::_wav_header()), 44, 'native WAV header is 44 bytes');
 for my $feed (qw(handleFeed homeFeed searchFeed libraryFeed podcastsFeed)) {
     ok(Plugins::SoloistBrowse::Menu->can($feed), "menu contract supplies $feed");
+}
+
+{
+    our @PLAYBACK_ARGS;
+    my @callback;
+    package Plugins::SoloistBrowse::Plugin;
+    sub preparePlayback {
+        my ($class, %args) = @_;
+        push @main::PLAYBACK_ARGS, \%args;
+    }
+    $INC{'Plugins/SoloistBrowse/Plugin.pm'} = __FILE__;
+
+    package TestTrack;
+    sub url { 'solobrowse://track:abc?account=acct' }
+
+    package TestSong;
+    sub track { bless {}, 'TestTrack' }
+    sub master { bless {}, 'TestClient' }
+    sub can { $_[1] eq 'seekdata' ? 1 : 0 }
+    sub seekdata { undef }
+
+    package TestClient;
+    sub id { 'player-1' }
+
+    package main;
+    my ($success, $error);
+    Plugins::SoloistBrowse::ProtocolHandler->getNextTrack(
+        bless({}, 'TestSong'),
+        sub { $success++ },
+        sub { $error = $_[1] },
+    );
+    is(scalar(@PLAYBACK_ARGS), 1, 'getNextTrack invokes async playback preparation');
+    my $prepared = $PLAYBACK_ARGS[-1];
+    is(ref($prepared->{callback}), 'CODE', 'getNextTrack supplies a CODE completion callback');
+    $prepared->{callback}->('acct', undef);
+    is($success, 1, 'async readiness callback reaches LMS success signature');
+    $error = undef;
+    $prepared->{callback}->(undef, 'test failure');
+    is($error, 'test failure', 'async failure callback reaches LMS error signature');
 }
 
 open(my $menu, '<', "$FindBin::Bin/../Menu.pm") or die $!;

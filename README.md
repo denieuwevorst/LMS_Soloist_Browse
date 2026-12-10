@@ -129,12 +129,25 @@ During playback the LMS log and the per-account `cache/soloist.log` expose
 this ordered sequence:
 
 ```text
-stage=start
-stage=spawned
+stage=protocol-registered
+stage=menu-play-received
+stage=prepare-playback-call
+stage=plugin-prepare-playback
+stage=lifecycle-acquire
+stage=runtime-start-call
+stage=runtime-start
+stage=runtime-config
+stage=shim-preload
+stage=process-spawned
 stage=ws-port
-stage=authenticated
-stage=play-sent
+stage=ws-tcp-connected
+stage=ws-connected
+stage=ws-authenticated
+stage=runtime-play-call
+stage=play-command-sent
 stage=track-confirmed
+stage=fifo-open
+stage=fifo-read
 stage=first-pcm
 ```
 

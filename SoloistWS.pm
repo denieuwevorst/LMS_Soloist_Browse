@@ -7,18 +7,6 @@ package Plugins::SoloistBrowse::SoloistWS;
 # connection open/close (Prinzip 3.1(5)). Built on Protocol::WebSocket::
 # Client 0.26, not LMS's own "Simple"-prefixed client (Pitfall 1, T-73-03).
 #
-# LOC policy (Phase 82-40): the 82-03 hard ceiling of <=340 total lines was
-# exceeded (363) purely by bugfix-history comments accumulated since the
-# transport-only cut (WR-01, CR-01, CR-03, T-73-04, T-73-05, T-73-09,
-# T-77-04, T-22-01) -- no new session state, wrapper, or handler was added.
-# Measured composition at time of this decision: 363 total lines, 248 code
-# lines (neither blank nor comment-only), 69 comment lines, 46 blank lines.
-# The code-only count (248) is still below the original 82-03 target of
-# ~280, so the ceiling is raised rather than the file trimmed: total <=400
-# lines, code-only <=280 lines. Both figures are enforced as a committed
-# regression guard in t/37_connect_lifecycle.t (SoloistWS LOC assertions),
-# not merely documented here in prose.
-
 use strict;
 use warnings;
 
@@ -105,12 +93,9 @@ sub _emitEvent {
 sub connect {
 	my $self = shift;
 
-	# T-2/T-77-04: the constructor port is only the startup value -- a
-	# daemon respawn is only found by re-reading the file every attempt.
 	my $fresh = $self->_readPort;
 	$self->port($fresh) if defined $fresh;
 
-	# Localhost, sub-5ms per live probe -- eval-guarded blocking connect.
 	my $sock = eval {
 		IO::Socket::INET->new(
 			PeerAddr => '127.0.0.1',
@@ -120,11 +105,13 @@ sub connect {
 		);
 	};
 	unless ($sock) {
+		require Plugins::SoloistBrowse::Diagnostics;
+		Plugins::SoloistBrowse::Diagnostics::failure(
+			'ws-tcp-connect', $@ || $! || 'connection failed',
+			account => $self->mac, port => $self->port,
+		);
 		$log->warn("SoloistWS: connect failed for " . ($self->mac // '?') . ": " . ($@ || $! || 'unknown error'));
 		$self->_attempts(($self->_attempts || 0) + 1);
-		# T-2: one errors[] channel for the whole Soloist backend (82-03
-		# discretion) -- module label 'Soloist' on purpose, not 'SoloistWS';
-		# the Transport origin is in the message text below, not the label.
 		if ($self->reconnectDelay >= RECONNECT_DELAY_MAX && !$self->_unreachableReported) {
 			$self->_unreachableReported(1);
 		}
@@ -138,6 +125,10 @@ sub connect {
 	$self->_sock($sock);
 	$self->_client($client);
 	$self->_sockOpen(1);    # WR-01: socket lifecycle, independent of handshake completion
+	require Plugins::SoloistBrowse::Diagnostics;
+	Plugins::SoloistBrowse::Diagnostics::stage(
+		'ws-tcp-connected', account => $self->mac, port => $port,
+	);
 
 	$client->on(
 		write   => sub { my $frame = $_[1]; my $s = $self->_sock; syswrite($s, $frame) if $s; },
@@ -150,8 +141,6 @@ sub connect {
 
 	$client->connect;
 
-	# Feeds handshake bytes AND frames -- read() routes internally until the
-	# handshake completes, then dispatches decoded frames to on_read.
 	Slim::Networking::Select::addRead($sock, sub {
 		my $n = sysread($sock, my $buf, 16384);
 		if (!defined $n || $n == 0) {
@@ -165,9 +154,6 @@ sub connect {
 	Slim::Utils::Timers::setTimer($self, Time::HiRes::time() + HANDSHAKE_TIMEOUT, \&_handshakeTimeoutTimer);
 }
 
-# _onHandshakeOk($self) -- WR-01: fires only once the handshake completes
-# (the vendored client drops frames while not ready). Extracted from the
-# anonymous `connect =>` callback (82-03) so it is directly testable.
 sub _onHandshakeOk {
 	my $self = shift;
 	Slim::Utils::Timers::killTimers($self, \&_handshakeTimeoutTimer);
@@ -176,17 +162,10 @@ sub _onHandshakeOk {
 	$self->_attempts(0);
 	$self->_unreachableReported(0);
 
-	# CR-03 (82-REVIEW.md, closed 82-11): get_auth_state MUST be on the wire
-	# BEFORE the _transport open callback fires -- that callback triggers a
-	# Control-side reconcile on the Control side, and the pairing question
-	# has to be asked before any reconcile can build on an answer nobody
-	# requested yet.
 	$self->sendCommand('get_auth_state');
 	$self->_emitEvent({ type => '_transport', state => 'open' });
 }
 
-# _handshakeTimeoutTimer($self) -- WR-01: fires HANDSHAKE_TIMEOUT seconds
-# after connect if the handshake never completed. No-op if it already did.
 sub _handshakeTimeoutTimer {
 	my $self = shift;
 	return if $self->connected;
@@ -241,8 +220,6 @@ sub _onClosed {
 	$self->connected(0);
 	$self->_sockOpen(0);
 
-	# Phase 82-03: forward the loss as a pseudo-frame BEFORE scheduling the
-	# reconnect -- Control classifies transport loss like any other event.
 	$self->_emitEvent({ type => '_transport', state => 'closed' });
 
 	$self->_scheduleReconnect;
@@ -305,6 +282,11 @@ sub sendCommand {
 	my ($self, $command, %params) = @_;
 
 	if (defined $params{uri} && $params{uri} !~ /^spotify:(?:track|episode):[A-Za-z0-9]+$/) {
+		require Plugins::SoloistBrowse::Diagnostics;
+		Plugins::SoloistBrowse::Diagnostics::failure(
+			'ws-command', 'invalid URI shape',
+			account => $self->mac, uri => $params{uri},
+		);
 		$log->warn("SoloistWS: refusing to send '$command' with invalid uri (" . ($self->mac // '?') . "): " . $params{uri});
 		return 0;
 	}
@@ -317,6 +299,11 @@ sub sendCommand {
 
 	my $client = $self->_client;
 	unless ($client && $self->connected) {
+		require Plugins::SoloistBrowse::Diagnostics;
+		Plugins::SoloistBrowse::Diagnostics::failure(
+			'ws-command', 'control socket is not connected',
+			account => $self->mac, command => $command,
+		);
 		main::DEBUGLOG && $log->is_debug && $log->debug(
 			"SoloistWS: sendCommand($command) dropped -- not connected (" . ($self->mac // '?') . ")"
 		);
@@ -326,6 +313,13 @@ sub sendCommand {
 	# name which command a terse daemon error was reacting to.
 	$self->lastCommand($command);
 	$client->write(to_json({ type => 'command', command => $command, %params }));
+	require Plugins::SoloistBrowse::Diagnostics;
+	Plugins::SoloistBrowse::Diagnostics::stage(
+		'ws-command-written',
+		account => $self->mac,
+		command => $command,
+		defined $params{uri} ? (uri => $params{uri}) : (),
+	);
 	return 1;
 }
 

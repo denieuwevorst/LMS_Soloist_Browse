@@ -9,6 +9,7 @@ use Errno qw(EAGAIN EWOULDBLOCK);
 use Fcntl qw(O_NONBLOCK O_RDWR);
 
 use Slim::Utils::Log;
+use Plugins::SoloistBrowse::Diagnostics;
 
 my $log = logger('plugin.soloistbrowse');
 
@@ -16,6 +17,7 @@ Slim::Player::ProtocolHandlers->registerHandler(
     'solobrowse',
     __PACKAGE__,
 );
+Plugins::SoloistBrowse::Diagnostics::stage('protocol-registered', scheme => 'solobrowse');
 
 sub parseUrl {
     my ($class_or_url, $maybe_url) = @_;
@@ -43,6 +45,12 @@ sub bufferThreshold { 8 }
 
 sub scanUrl {
     my ($class, $url, $args) = @_;
+    my %item = $class->parseUrl($url);
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'protocol-scan-url',
+        account => $item{account_id},
+        uri => $item{uri},
+    );
     my $song = $args->{song};
     my $track = $song->currentTrack;
     for my $target ($song, $track) {
@@ -53,6 +61,13 @@ sub scanUrl {
         $target->channels(2) if $target->can('channels');
     }
     $song->blockalign(4) if $song->can('blockalign');
+    unless (ref($args->{cb}) eq 'CODE') {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'protocol-scan-url', 'scan callback is not a CODE reference',
+            account => $item{account_id},
+        );
+        return;
+    }
     $args->{cb}->($track);
 }
 
@@ -70,12 +85,23 @@ sub getNextTrack {
     my ($class, $song, $success_cb, $error_cb) = @_;
     my $url = $song->track->url || '';
     my %item = $class->parseUrl($url);
+    my $client = eval { $song->master };
+    my $player_id = eval { $client->id } // 'unknown';
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'menu-play-received',
+        account => $item{account_id},
+        player => $player_id,
+        uri => $item{uri},
+    );
     unless ($item{uri}) {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'menu-play-received', 'invalid SoloistBrowse URL',
+            player => $player_id,
+        );
         $error_cb->('PROBLEM_OPENING', 'Invalid SoloistBrowse URL');
         return;
     }
 
-    my $client = $song->master;
     my $position_ms = $song->can('seekdata')
         && $song->seekdata
         && defined $song->seekdata->{timeOffset}
@@ -83,20 +109,50 @@ sub getNextTrack {
         : 0;
 
     require Plugins::SoloistBrowse::Plugin;
-    Plugins::SoloistBrowse::Plugin->preparePlayback(
-        account_id => $item{account_id},
-        player_id => $client->id,
-        uri => $item{uri},
+    unless (ref($success_cb) eq 'CODE' && ref($error_cb) eq 'CODE') {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'lms-callbacks', 'getNextTrack callback shape is invalid',
+            account => $item{account_id}, player => $player_id,
+        );
+        return;
+    }
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'prepare-playback-call',
+        account => $item{account_id}, player => $player_id, uri => $item{uri},
         position_ms => $position_ms,
-        callback => sub {
-            my ($ready, $error) = @_;
-            if (!$ready) {
-                $error_cb->('PROBLEM_OPENING', $error || 'Soloist start failed');
-                return;
-            }
-            $success_cb->();
-        },
     );
+    my $ok = eval {
+        Plugins::SoloistBrowse::Plugin->preparePlayback(
+            account_id => $item{account_id},
+            player_id => $player_id,
+            uri => $item{uri},
+            position_ms => $position_ms,
+            callback => sub {
+                my ($ready, $error) = @_;
+                if (!$ready) {
+                    Plugins::SoloistBrowse::Diagnostics::failure(
+                        'prepare-playback-callback', $error || 'Soloist start failed',
+                        account => $item{account_id}, player => $player_id,
+                    );
+                    $error_cb->('PROBLEM_OPENING', $error || 'Soloist start failed');
+                    return;
+                }
+                Plugins::SoloistBrowse::Diagnostics::stage(
+                    'prepare-playback-callback',
+                    account => $item{account_id}, player => $player_id, result => 'ready',
+                );
+                $success_cb->();
+            },
+        );
+        1;
+    };
+    if (!$ok) {
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'prepare-playback-call', $@ || 'preparePlayback threw',
+            account => $item{account_id}, player => $player_id,
+        );
+        $error_cb->('PROBLEM_OPENING', $@ || 'Playback preparation failed');
+    }
 }
 
 sub new {
@@ -110,13 +166,19 @@ sub new {
     require Plugins::SoloistBrowse::Plugin;
     my $info = Plugins::SoloistBrowse::Plugin->streamInfo($item{account_id});
     unless ($info && -p $info->{fifoPath}) {
-        $log->error("account '$item{account_id}' has no PCM FIFO");
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'fifo-open', 'account has no PCM FIFO',
+            account => $item{account_id},
+        );
         return;
     }
 
     my $self = $class->SUPER::new();
     unless (sysopen($self, $info->{fifoPath}, O_RDWR | O_NONBLOCK)) {
-        $log->error("cannot open PCM FIFO '$info->{fifoPath}': $!");
+        Plugins::SoloistBrowse::Diagnostics::failure(
+            'fifo-open', $!,
+            account => $item{account_id}, path => $info->{fifoPath},
+        );
         return;
     }
     binmode($self);
@@ -134,6 +196,10 @@ sub new {
     ${*$self}{account_id} = $item{account_id};
     ${*$self}{client_id} = eval { $args->{client}->master->id } || '';
     ${*$self}{first_audio_logged} = 0;
+    Plugins::SoloistBrowse::Diagnostics::stage(
+        'fifo-open',
+        account => $item{account_id}, path => $info->{fifoPath}, result => 'opened',
+    );
     return $self;
 }
 
@@ -153,6 +219,13 @@ sub sysread {
     $length = $left if defined $left && $left < $length;
     my $read = CORE::sysread($self, $_[1], $length, $offset);
     if (!defined $read && ($! == EAGAIN || $! == EWOULDBLOCK)) {
+        unless (${*$self}{blocked_logged}) {
+            ${*$self}{blocked_logged} = 1;
+            Plugins::SoloistBrowse::Diagnostics::stage(
+                'fifo-read-blocked',
+                account => ${*$self}{account_id}, path => 'audio.pcm', result => 'waiting',
+            );
+        }
         $! = EWOULDBLOCK;
         return;
     }
@@ -160,6 +233,10 @@ sub sysread {
         if $read && defined ${*$self}{audio_bytes_left};
     if ($read && !${*$self}{first_audio_logged}) {
         ${*$self}{first_audio_logged} = 1;
+        Plugins::SoloistBrowse::Diagnostics::stage(
+            'fifo-read',
+            account => ${*$self}{account_id}, bytes => $read,
+        );
         eval {
             require Plugins::SoloistBrowse::Plugin;
             Plugins::SoloistBrowse::Plugin->noteFirstAudio(
