@@ -22,6 +22,8 @@ package Plugins::SoloistBrowse::SoloistWS;
 use strict;
 use warnings;
 
+use Carp ();
+
 BEGIN {
     require File::Basename;
     unshift @INC, File::Basename::dirname(__FILE__) . '/Vendor';
@@ -51,7 +53,6 @@ __PACKAGE__->mk_accessor( rw => qw(
 	authState
 	lastCommand
 	reconnectDelay
-	onEvent
 	_sock
 	_client
 	_sockOpen
@@ -77,7 +78,28 @@ sub new {
 	$self->reconnectDelay(RECONNECT_DELAY_MIN);
 	$self->_attempts(0);
 	$self->_unreachableReported(0);
+	my $event_callback = exists $args{onEvent} && defined $args{onEvent}
+		? $args{onEvent}
+		: sub { $log->warn('SoloistWS: event callback is not configured (' . ($self->mac // '?') . ')') };
+	$self->onEvent($event_callback);
 	return $self;
+}
+
+sub onEvent {
+	my ($self, @args) = @_;
+	return $self->{onEvent} unless @args;
+	Carp::croak('SoloistWS onEvent callback must be a CODE reference')
+		unless ref($args[0]) eq 'CODE';
+	$self->{onEvent} = $args[0];
+	return $self;
+}
+
+sub _emitEvent {
+	my ($self, $event) = @_;
+	my $callback = $self->onEvent;
+	Carp::croak('SoloistWS event callback is not a CODE reference')
+		unless ref($callback) eq 'CODE';
+	$callback->($event);
 }
 
 sub connect {
@@ -160,9 +182,7 @@ sub _onHandshakeOk {
 	# has to be asked before any reconcile can build on an answer nobody
 	# requested yet.
 	$self->sendCommand('get_auth_state');
-	if (my $cb = $self->onEvent) {
-		$cb->({ type => '_transport', state => 'open' });
-	}
+	$self->_emitEvent({ type => '_transport', state => 'open' });
 }
 
 # _handshakeTimeoutTimer($self) -- WR-01: fires HANDSHAKE_TIMEOUT seconds
@@ -202,9 +222,7 @@ sub disconnect {
 	$self->connected(0);
 	$self->_sockOpen(0);
 
-	if ($wasOpen && (my $cb = $self->onEvent)) {
-		$cb->({ type => '_transport', state => 'closed' });
-	}
+	$self->_emitEvent({ type => '_transport', state => 'closed' }) if $wasOpen;
 }
 
 sub _onClosed {
@@ -225,9 +243,7 @@ sub _onClosed {
 
 	# Phase 82-03: forward the loss as a pseudo-frame BEFORE scheduling the
 	# reconnect -- Control classifies transport loss like any other event.
-	if (my $cb = $self->onEvent) {
-		$cb->({ type => '_transport', state => 'closed' });
-	}
+	$self->_emitEvent({ type => '_transport', state => 'closed' });
 
 	$self->_scheduleReconnect;
 }
@@ -378,14 +394,7 @@ sub _onMessage {
 		$msg->{command} = $self->lastCommand
 			unless defined $msg->{command};
 	}
-	if (my $cb = $self->onEvent) {
-		$cb->($msg);
-	}
-	else {
-		main::DEBUGLOG && $log->is_debug && $log->debug(
-			"SoloistWS: no onEvent consumer, frame '$type' dropped (" . ($self->mac // '?') . ")"
-		);
-	}
+	$self->_emitEvent($msg);
 }
 
 1;

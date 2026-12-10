@@ -23,6 +23,13 @@ sub new {
     $self->{version} = $params{version};
 
     # User callbacks.  Only write and read are mandatory.
+    for my $callback (qw(on_write on_read on_connect on_eof on_error on_pong on_ping)) {
+        Carp::croak("$callback callback must be a CODE reference")
+            if exists $params{$callback}
+                && defined $params{$callback}
+                && ref($params{$callback}) ne 'CODE';
+    }
+
     $self->{on_write} = $params{on_write};
     $self->{on_read} = $params{on_read};
 
@@ -70,6 +77,12 @@ sub on {
 
     foreach my $event (keys %handlers)
     {
+        Carp::croak("on_$event callback must be a CODE reference or undef")
+            if defined $handlers{$event} && ref($handlers{$event}) ne 'CODE';
+        if (!defined $handlers{$event}) {
+            delete $self->{"on_$event"};
+            next;
+        }
         $self->{"on_$event"} = $handlers{$event};
     }
 
@@ -86,13 +99,17 @@ sub read {
     # handshake is always the beginning of the WS process
     unless ($hs->is_done) {
         if (!$hs->parse($buffer)) {
-            $self->{on_error}->($self, $hs->error);
+            my $callback = $self->{on_error};
+            Carp::croak('WebSocket error callback is required for handshake failures')
+                unless ref($callback) eq 'CODE';
+            $callback->($self, $hs->error);
             return $self;
         }
 
         if ($hs->is_done) {
             $self->{state} = 1;
-            $self->{on_connect}->($self) if $self->{on_connect};
+            $self->{on_connect}->($self)
+                if ref($self->{on_connect}) eq 'CODE';
         }
     }
 
@@ -105,15 +122,21 @@ sub read {
                 # Remote WebSocket close (TCP socket may stay open for a bit)
                 $self->disconnect if ($self->is_ready);
                 # TODO: see message in disconnect() about error code / reason
-                $self->{on_eof}->($self) if $self->{on_eof};
+                $self->{on_eof}->($self)
+                    if ref($self->{on_eof}) eq 'CODE';
             } elsif ($frame_buffer->is_pong) {
                 # Server responded to our ping.
-                $self->{on_pong}->($self, $bytes) if $self->{on_pong};
+                $self->{on_pong}->($self, $bytes)
+                    if ref($self->{on_pong}) eq 'CODE';
             } elsif ($frame_buffer->is_ping) {
                 # Server sent ping request.
-                $self->{on_ping}->($self, $bytes) if $self->{on_ping};
+                $self->{on_ping}->($self, $bytes)
+                    if ref($self->{on_ping}) eq 'CODE';
             } else {
-                $self->{on_read}->($self, $bytes);
+                my $callback = $self->{on_read};
+                Carp::croak('WebSocket read callback is required before receiving messages')
+                    unless ref($callback) eq 'CODE';
+                $callback->($self, $bytes);
             }
         }
     }
@@ -134,7 +157,10 @@ sub write {
           ref $buffer
           ? $buffer
           : $self->_build_frame(masked => 1, buffer => $buffer);
-        $self->{on_write}->($self, $frame->to_bytes);
+        my $callback = $self->{on_write};
+        Carp::croak('WebSocket write callback is required before sending messages')
+            unless ref($callback) eq 'CODE';
+        $callback->($self, $frame->to_bytes);
     } else {
         warn "Protocol::WebSocket::Client: write() on " . ($self->{state} ? 'closed' : 'unconnected') . " WebSocket.";
     }
@@ -150,7 +176,10 @@ sub connect {
     if ($self->{state} == 0) {
         my $hs = $self->{hs};
 
-        $self->{on_write}->($self, $hs->to_string);
+        my $callback = $self->{on_write};
+        Carp::croak('WebSocket write callback is required before connecting')
+            unless ref($callback) eq 'CODE';
+        $callback->($self, $hs->to_string);
     } else {
         warn "Protocol::WebSocket::Client: connect() on " . ($self->{state} > 0 ? 'already-connected' : 'closed') . " WebSocket.";
     }
